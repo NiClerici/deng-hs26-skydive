@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 from opensky_api import OpenSkyApi
 from sqlalchemy import URL, create_engine, text
+from gcs_writer import write_parquet
 
 
 TZ = ZoneInfo("Europe/Zurich")
@@ -15,6 +16,12 @@ DROPZONES_CSV = Path(__file__).resolve().parent.parent / "data" / "swiss_dropzon
 load_dotenv()
 api = OpenSkyApi(client_id=os.getenv("CLIENT_ID"),client_secret=os.getenv("CLIENT_SECRET"))
 
+# Explicit schema = contract with downstream. An empty day (winter) still gets typed
+# columns, so every Parquet file in raw/flights/ has the same schema for BigQuery.
+FLIGHT_SCHEMA = {
+    "dropzone_id": "string", "icao24": "string", "callsign": "string",
+    "DepartureAirport": "string", "ArrivalAirport": "string", "Duration": "Int64",
+}
 
 def upsert(connection, table, df, keys):
     """Insert rows; rows whose keys already exist are updated."""
@@ -47,7 +54,7 @@ def load_flight_data(day):
         departues = api.get_departures_by_airport(icao,int(day_03.timestamp()),int(day_23.timestamp())-1)
 
         for flight in departues or []:
-            flight_history["date"].append(datetime.datetime.fromtimestamp(flight.firstSeen, TZ).strftime("%Y-%m-%d %H:%M:%S"))
+            flight_history["date"].append(pd.Timestamp(flight.firstSeen, unit="s", tz="UTC"))
             flight_history["icao24"].append(flight.icao24)
             flight_history["callsign"].append((flight.callsign or "").strip())
             flight_history["dropzone_id"].append(icao)
@@ -73,10 +80,25 @@ def ingest_flight_history(flight_history: pd.DataFrame, connection):
         print("no flights for this day")
         return
 
+    # Postgres (local dev) stores UTC without time zone, like the backfilled history
+    # (the jumpability SQL converts flight_history from UTC to Zurich time)
+    flight_history["timestamp"] = flight_history["timestamp"].dt.tz_convert("UTC").dt.tz_localize(None)
+
     upsert(connection, "flight_history", flight_history, ("dropzone_id", "timestamp", "icao24"))
     print(f"Loaded {len(flight_history):,} rows into flight_history.")
 
+def to_gcs(day):
+    """Departures of one Zurich day -> raw/flights/dt=YYYY-MM-DD/flights.parquet.
+
+    The file is written even when there were no flights: it proves the day was loaded.
+    A rerun of the same day replaces the file (idempotent).
+    """
+    df = load_flight_data(day).astype(FLIGHT_SCHEMA)
+    df["date"] = pd.to_datetime(df["date"], utc=True)
+    return write_parquet(df, f"raw/flights/dt={day:%Y-%m-%d}/flights.parquet", source="opensky")
+
 def main(day=None):
+    """Local development only: load one day of flights into Postgres."""
     if day is None:
         day = datetime.datetime.now(TZ).date() - datetime.timedelta(days=1)
     url = URL.create(

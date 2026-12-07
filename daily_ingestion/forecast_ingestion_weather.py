@@ -6,12 +6,22 @@ import os
 import openmeteo_requests as omr
 import pandas as pd
 
+from gcs_writer import write_parquet
+
 
 openmeteo = omr.Client()
 
-url = "https://api.open-meteo.com/v1/forecast"
+FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+HISTORY_URL = "https://historical-forecast-api.open-meteo.com/v1/forecast"
 
 DROPZONES_CSV = Path(__file__).resolve().parent.parent / "data" / "swiss_dropzones.csv"
+
+TZ = "Europe/Zurich"
+
+# Order matters: hourly.Variables(i) comes back in this order
+VARIABLES = ["temperature_2m", "wind_speed_10m", "wind_gusts_10m", "cloud_cover_low",
+             "precipitation", "visibility", "wind_speed_850hPa", "wind_speed_700hPa"]
+
 
 def upsert(connection, table, df, keys):
      """Insert rows; rows whose keys already exist are updated."""
@@ -24,59 +34,83 @@ def upsert(connection, table, df, keys):
          df.to_dict("records"),
      )
 
-def get_weather():
-    dropzones_df = pd.read_csv(DROPZONES_CSV, usecols=["dz_id", "name", "lat", "lon"])
-    weather_forecast = []
 
-    for index, row in dropzones_df.iterrows():
+def fetch_hourly(url, extra_params=None):
+    """Hourly weather for every dropzone from an Open-Meteo endpoint.
+
+    Shared by the forecast (FORECAST_URL) and the history (HISTORY_URL, with
+    start_date / end_date). `date` stays in UTC as the API sends it.
+    """
+    dropzones_df = pd.read_csv(DROPZONES_CSV, usecols=["dz_id", "name", "lat", "lon"])
+    frames = []
+
+    for _, row in dropzones_df.iterrows():
         print(f"Dropzone: {row['name']} ({row['lat']}, {row['lon']})")
         params = {
-            "latitude": row['lat'],
-            "longitude": row['lon'],
-            "hourly":  ["temperature_2m", "wind_speed_10m", "wind_gusts_10m", "cloud_cover_low", "precipitation", "visibility", "wind_speed_850hPa", "wind_speed_700hPa"],
-            "timezone": "Europe/Zurich",
+            "latitude": row["lat"],
+            "longitude": row["lon"],
+            "hourly": VARIABLES,
+            "timezone": TZ,  # aligns the requested days with Zurich midnight
+            **(extra_params or {}),
         }
-
-        responses = openmeteo.weather_api(url, params=params)
-
-        response = responses[0]
-        print(f"Coord.: {response.Latitude()}°N {response.Longitude()}°E")
-
+        response = openmeteo.weather_api(url, params=params)[0]
         hourly = response.Hourly()
-        hourly_temperature_2m = hourly.Variables(0).ValuesAsNumpy()
-        hourly_wind_speed_10m = hourly.Variables(1).ValuesAsNumpy()
-        hourly_wind_gusts_10m = hourly.Variables(2).ValuesAsNumpy()
-        hourly_cloud_cover_low = hourly.Variables(3).ValuesAsNumpy()
-        hourly_precipitation = hourly.Variables(4).ValuesAsNumpy()
-        hourly_visibility = hourly.Variables(5).ValuesAsNumpy()
-        hourly_wind_speed_850hPa = hourly.Variables(6).ValuesAsNumpy()
-        hourly_wind_speed_700hPa = hourly.Variables(7).ValuesAsNumpy()
 
-        hourly_data = {
+        data = {
             "date": pd.date_range(
-                start = pd.to_datetime(hourly.Time(),unit='s', utc=True),
-                end = pd.to_datetime(hourly.TimeEnd(),unit='s', utc=True) ,
-                freq = pd.Timedelta(seconds=hourly.Interval()),
-                inclusive = "left"
-                )
+                start=pd.to_datetime(hourly.Time(), unit="s", utc=True),
+                end=pd.to_datetime(hourly.TimeEnd(), unit="s", utc=True),
+                freq=pd.Timedelta(seconds=hourly.Interval()),
+                inclusive="left",
+            )
         }
+        for i, name in enumerate(VARIABLES):
+            # float64 everywhere, so every Parquet file has the same schema
+            data[name] = hourly.Variables(i).ValuesAsNumpy().astype("float64")
+        data["dropzone_id"] = row["dz_id"]
+        frames.append(pd.DataFrame(data))
 
-        hourly_data["temperature_2m"] = hourly_temperature_2m
-        hourly_data["wind_speed_10m"] = hourly_wind_speed_10m
-        hourly_data["wind_gusts_10m"] = hourly_wind_gusts_10m
-        hourly_data["cloud_cover_low"] = hourly_cloud_cover_low
-        hourly_data["precipitation"] = hourly_precipitation
-        hourly_data["visibility"] = hourly_visibility
-        hourly_data["wind_speed_850hPa"] = hourly_wind_speed_850hPa
-        hourly_data["wind_speed_700hPa"] = hourly_wind_speed_700hPa
-        hourly_data["dropzone_id"] = row['dz_id']
+    return pd.concat(frames, ignore_index=True)
 
-        hourly_dataframe = pd.DataFrame(data=hourly_data)
-        hourly_dataframe["date"] = hourly_dataframe["date"].dt.tz_convert("Europe/Zurich").dt.tz_localize(None)
-        weather_forecast.append(hourly_dataframe)
-        print(hourly_dataframe.head())
 
-    return pd.concat(weather_forecast, ignore_index=True)
+def get_weather():
+    """7-day forecast for all dropzones (UTC timestamps)."""
+    return fetch_hourly(FORECAST_URL)
+
+
+def get_weather_history(start: date, end: date):
+    """Archived hourly forecasts between start and end (inclusive, Zurich dates)."""
+    return fetch_hourly(HISTORY_URL, {"start_date": f"{start:%Y-%m-%d}", "end_date": f"{end:%Y-%m-%d}"})
+
+
+def to_gcs(run_date: date):
+    """Forecast of this run -> raw/weather_forecast/run_date=YYYY-MM-DD/.
+
+    One file per run: older forecasts stay in the lake, a rerun of the same day replaces its file.
+    """
+    df = get_weather()
+    if df.empty:
+        raise RuntimeError("Open-Meteo returned no forecast data")
+    return write_parquet(df, f"raw/weather_forecast/run_date={run_date:%Y-%m-%d}/forecast.parquet",
+                         source="open-meteo-forecast")
+
+
+def history_to_gcs(start: date, end: date):
+    """History start..end -> one file per Zurich day: raw/weather_history/dt=YYYY-MM-DD/.
+
+    One API call per dropzone for the whole range, then split by day, so a backfill over
+    months stays cheap and a rerun of any day replaces exactly that day's file.
+    """
+    df = get_weather_history(start, end)
+    if df.empty:
+        raise RuntimeError(f"Open-Meteo returned no history for {start}..{end}")
+    local_day = df["date"].dt.tz_convert(TZ).dt.date
+    uris = []
+    for day, day_df in df.groupby(local_day):
+        uris.append(write_parquet(day_df, f"raw/weather_history/dt={day:%Y-%m-%d}/weather.parquet",
+                                  source="open-meteo-historical-forecast"))
+    return uris
+
 
 def ingest_weather_forecast(weather_forecast: pd.DataFrame,connection):
     weather_forecast = weather_forecast.rename(columns={
@@ -93,11 +127,15 @@ def ingest_weather_forecast(weather_forecast: pd.DataFrame,connection):
     if weather_forecast.empty:
             raise RuntimeError("no weather forecast data == we gonna die")
 
+    # Postgres (local dev) keeps Zurich wall-clock time as in the midterm schema
+    weather_forecast["timestamp"] = weather_forecast["timestamp"].dt.tz_convert(TZ).dt.tz_localize(None)
+
     connection.execute(text("DELETE FROM public.weather_forecast"))
     upsert(connection, "weather_forecast", weather_forecast, ("dropzone_id", "timestamp"))
     print(f"Loaded {len(weather_forecast):,} rows into weather_forecast.")
 
 def main():
+     """Local development only: load the forecast into Postgres."""
      url = URL.create(
          "postgresql+psycopg", host=os.environ.get("POSTGRES_HOST", "postgres"),
          port=int(os.environ.get("POSTGRES_PORT", 5432)), database=os.environ["POSTGRES_DB"],
@@ -109,7 +147,7 @@ def main():
              with engine.begin() as connection:
                  connection.execute(text("SET LOCAL lock_timeout = '10s'"))
                  ingest_weather_forecast(get_weather(), connection)
-     finally:    
+     finally:
              engine.dispose()
 
 if __name__ == "__main__":

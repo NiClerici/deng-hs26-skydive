@@ -44,16 +44,15 @@ services:
     build:
       context: ..
       dockerfile: storage/Dockerfile
-    env_file: ../.env  # OpenSky CLIENT_ID / CLIENT_SECRET + Postgres credentials
+    env_file: ../.env  # OpenSky CLIENT_ID / CLIENT_SECRET, GCP_PROJECT_ID, GCS_BUCKET
     environment:
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: 5432
       PREFECT_API_URL: http://orchestrator:4200/api  # service name on the compose network
+      GOOGLE_APPLICATION_CREDENTIALS: /secrets/pipeline-sa.json  # overrides the host path from .env
     volumes:
-      - ../data:/app/data:ro  # swiss_dropzones.csv is only read
+      - ../data:/app/data:ro  # seed CSVs (dropzones, jump aircraft) are only read
+      - ../secrets:/secrets:ro  # service-account key, mounted read-only, never baked into the image
+    # The flow writes to GCS only, so it does not need Postgres
     depends_on:
-      postgres:
-        condition: service_healthy
       orchestrator:
         condition: service_healthy
     restart: unless-stopped
