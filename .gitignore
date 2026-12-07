@@ -3,5 +3,8 @@ __pycache__/
 data/raw/
 .terraform/
 *.tfstate*
+terraform.tfvars
+secrets/
 data/forecast/
 script/opensky_flights.py
+requirements/Course Documents/

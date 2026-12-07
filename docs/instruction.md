@@ -1,4 +1,4 @@
-# Instructions: run and verify the local pipeline
+git# Instructions: run and verify the local pipeline
 
 Run all commands from the repo root. Requires Docker.
 
