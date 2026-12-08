@@ -8,6 +8,7 @@ from prefect.runtime import flow_run
 import daily_ingestion_flight as flights
 import forecast_ingestion_weather as weather
 import reference_ingestion as reference
+import bigquery_transform
 
 TZ = ZoneInfo("Europe/Zurich")
 
@@ -29,6 +30,10 @@ def weather_history_to_gcs(start: date, end: date):
 def reference_to_gcs():
     return reference.to_gcs()
 
+@task
+def transform_bigquery():
+    bigquery_transform.run()
+
 
 @flow(log_prints=True)
 def daily_ingestion(day: date | None = None):
@@ -47,6 +52,8 @@ def daily_ingestion(day: date | None = None):
     for future in futures:
         future.result()  # wait; raises if a task failed after all its retries
 
+    transform_bigquery()  # runs after all sources are in the lake, but not in parallel
+
 
 @flow(log_prints=True)
 def backfill_flights(start: date, end: date):
@@ -55,12 +62,14 @@ def backfill_flights(start: date, end: date):
     while day <= end:
         flights_to_gcs(day)
         day += timedelta(days=1)
+    transform_bigquery()  
 
 
 @flow(log_prints=True)
 def backfill_weather_history(start: date, end: date):
     """Loads the weather history start..end (one API call per dropzone, one file per day)."""
     weather_history_to_gcs(start, end)
+    transform_bigquery() 
 
 
 if __name__ == "__main__":
