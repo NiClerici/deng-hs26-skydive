@@ -51,9 +51,13 @@ def load_flight_data(day):
         name = dz["name"]
         print("Dropzone: ",name)
 
-        departues = api.get_departures_by_airport(icao,int(day_03.timestamp()),int(day_23.timestamp())-1)
+        departures = api.get_departures_by_airport(icao,int(day_03.timestamp()),int(day_23.timestamp())-1)
+        # The client returns [] for "no flights" (HTTP 404) and None when the request failed
+        # (429 rate limit, 5xx). Raise on None so Prefect retries instead of writing an empty day.
+        if departures is None:
+            raise RuntimeError(f"OpenSky request failed for {icao} on {day} (rate limit or server error)")
 
-        for flight in departues or []:
+        for flight in departures:
             flight_history["date"].append(pd.Timestamp(flight.firstSeen, unit="s", tz="UTC"))
             flight_history["icao24"].append(flight.icao24)
             flight_history["callsign"].append((flight.callsign or "").strip())
