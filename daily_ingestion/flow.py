@@ -9,6 +9,7 @@ import daily_ingestion_flight as flights
 import forecast_ingestion_weather as weather
 import reference_ingestion as reference
 import bigquery_transform
+import dq_checks
 
 TZ = ZoneInfo("Europe/Zurich")
 
@@ -34,6 +35,10 @@ def reference_to_gcs():
 def transform_bigquery():
     bigquery_transform.run()
 
+@task
+def data_quality_checks(day = None):
+    dq_checks.run(day)
+
 
 @flow(log_prints=True)
 def daily_ingestion(day: date | None = None):
@@ -53,6 +58,7 @@ def daily_ingestion(day: date | None = None):
         future.result()  # wait; raises if a task failed after all its retries
 
     transform_bigquery()  # runs after all sources are in the lake, but not in parallel
+    data_quality_checks(day)  # runs after the transform, but not in parallel
 
 
 @flow(log_prints=True)
@@ -63,6 +69,7 @@ def backfill_flights(start: date, end: date):
         flights_to_gcs(day)
         day += timedelta(days=1)
     transform_bigquery()  
+    data_quality_checks()  # runs after the transform, but not in parallel
 
 
 @flow(log_prints=True)
@@ -70,6 +77,7 @@ def backfill_weather_history(start: date, end: date):
     """Loads the weather history start..end (one API call per dropzone, one file per day)."""
     weather_history_to_gcs(start, end)
     transform_bigquery() 
+    data_quality_checks()  # runs after the transform, but not in parallel
 
 
 if __name__ == "__main__":
