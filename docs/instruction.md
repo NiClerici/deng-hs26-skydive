@@ -1,107 +1,142 @@
-git# Instructions: run and verify the local pipeline
+# Instructions: set up, run and verify the pipeline
 
-Run all commands from the repo root. Requires Docker.
+Run every command from the repo root. Takes about 30 minutes, most of it waiting.
 
-## 1. Setup
+## 0. Prerequisites
+- Docker (with Compose), [Terraform](https://developer.hashicorp.com/terraform/install) ≥ 1.5, [gcloud CLI](https://cloud.google.com/sdk/docs/install) (includes `bq`)
+- A Google Cloud project with billing enabled. You need the **Owner** role on it, because Terraform creates a service account and IAM bindings. The cost of this pipeline is a few cents.
+- Optional: OpenSky API client (`CLIENT_ID` / `CLIENT_SECRET`, free account at opensky-network.org). Without it everything works except loading new flights (see step 4).
+
+```bash
+gcloud auth login
+gcloud auth application-default login      # credentials for Terraform
+gcloud config set project <PROJECT_ID>
 ```
+
+## 1. Provision the infrastructure (Terraform)
+```bash
+cd terraform
+cp terraform.tfvars.example terraform.tfvars   # set project_id and a globally unique bucket_name
+terraform init
+terraform plan        # expected: Plan: 11 to add, 0 to change, 0 to destroy.
+terraform apply       # confirm with yes
+terraform output      # bucket_name, staging_dataset, curated_dataset, pipeline_sa
+```
+A second `terraform plan` must report `No changes.`. Keep the default region `europe-west6`.
+
+Create the key for the pipeline's service account. It is stored in the git-ignored folder `secrets/`:
+```bash
+mkdir -p ../secrets
+gcloud iam service-accounts keys create ../secrets/pipeline-sa.json \
+  --iam-account="$(terraform output -raw pipeline_sa)"
+cd ..
+```
+
+## 2. Configure
+```bash
 cp .env.example .env
 ```
-Fill in `CLIENT_ID` / `CLIENT_SECRET` (OpenSky) and the `POSTGRES_*` values (use `skydive` for user and database; the commands below assume it).
+Set `GCP_PROJECT_ID` and `GCS_BUCKET` (= `terraform output -raw bucket_name`). If you have an OpenSky account, also set `CLIENT_ID` and `CLIENT_SECRET`. Leave the rest as it is.
 
-## 2. Start the stack
-```
-docker compose -f storage/docker-compose.yml up -d --build postgres orchestrator daily_ingestion pgadmin
+## 3. Start Prefect and load the flight history
+```bash
+docker compose -f storage/docker-compose.yml up -d --build orchestrator daily_ingestion
 docker compose -f storage/docker-compose.yml ps
 ```
-Expected: `postgres` and `orchestrator` are `healthy`, `daily_ingestion` and `pgadmin` are `Up`. On the first start Postgres creates the tables from `storage/sql/schema.sql`.
+Expected: `orchestrator` is `healthy`, `daily_ingestion` is `Up`. The Prefect UI is at <http://localhost:4200>, and under **Deployments** it shows `daily-ingestion/daily`, `backfill-flights/backfill` and `backfill-weather-history/backfill`.
 
-pgAdmin (optional, to browse the tables and views) is at <http://localhost:5050>. Log in with `PGADMIN_DEFAULT_EMAIL` / `PGADMIN_DEFAULT_PASSWORD` from `.env`; the `skydive` server is pre-registered, its password is `POSTGRES_PASSWORD`.
+One-off upload of the Jan–Sep 2026 flights from the committed CSVs (needs no OpenSky):
+```bash
+docker compose -f storage/docker-compose.yml run --rm daily_ingestion python daily_ingestion/bootstrap_flights_to_gcs.py
+```
+Expected: one `Wrote … rows to gs://<bucket>/raw/flights/dt=…` line per day, then `Uploaded … flights for … days.`
 
-## 3. Load the seed data (once)
-```
-docker compose -f storage/docker-compose.yml run --rm ingestion python storage/scripts/manual_data_ingest.py
-```
-Expected: `Loaded 6 rows into swiss_dropzone.` and a row count for `jump_aircraft`. Without this step the daily run fails on a foreign key (`dropzone_id` not in `swiss_dropzone`).
+## 4. Run the daily pipeline once
+Prefect UI → **Deployments** → `daily-ingestion/daily` → **Run** → **Quick run**.
 
-## 4. Load the history (once)
-The history CSVs are committed (`data/past`: weather, `data/flights`: flights), so this step needs no OpenSky or Open-Meteo access. Run it after step 3, the tables reference `swiss_dropzone`.
-```
-docker compose -f storage/docker-compose.yml run --rm ingestion python storage/scripts/weather_history_data_ingest.py
-docker compose -f storage/docker-compose.yml run --rm ingestion python storage/scripts/flight_history_data_ingest.py
-```
-Expected: `Loaded 6,528 rows into weather_history.` once per weather file (12 lines) and one `Loaded ... rows into flight_history.` line per dropzone (6 lines, 17,309 rows in total). Both commands can be rerun (upserts).
+Expected: the run is **Completed**. The logs show `Wrote …` for the forecast, flights, weather and reference, then `Running 01_staging_external.sql` … `07_v_forecast_daily.sql`, then 7 lines `OK <check>`.
 
-The CSVs can be recreated with `script/meteo_past.py` and `script/flight_data.py`; `flight_data.py` needs the OpenSky credentials and takes days because of the quota.
+**Without OpenSky credentials** the task `flights_to_gcs` fails and retries (3 × 15 min). The other three tasks still write to the lake. You can cancel the run once they are Completed and continue with step 5. Step 5 runs the transform and DQ checks.
 
-## 5. Run the pipeline
-Open the Prefect UI at <http://localhost:4200> -> **Deployments** -> `daily-ingestion/daily` -> **Run** -> **Quick run**.
-
-Expected: state **Completed**, with logs `Loaded ... rows into weather_forecast` and `... into flight_history`.
-
-If the flights task fails with `401 Unauthorized`, OpenSky rejected `CLIENT_ID` / `CLIENT_SECRET` in `.env`. The forecast of that run is already stored (it runs first) and the history from step 4 is unaffected, so you can continue with step 6 and 7. After fixing `.env`, recreate the runner (`docker compose -f storage/docker-compose.yml up -d --force-recreate daily_ingestion`) and run `daily` again.
-
-## 6. Check the data
-```
-docker compose -f storage/docker-compose.yml exec postgres psql -U skydive -d skydive \
-  -c "SELECT count(*) FROM weather_history;" \
-  -c "SELECT count(*) FROM flight_history;" \
-  -c "SELECT dropzone_id, count(*), min(timestamp), max(timestamp) FROM weather_forecast GROUP BY 1 ORDER BY 1;" \
-  -c "SELECT date(timestamp), count(*) FROM flight_history GROUP BY 1 ORDER BY 1 DESC LIMIT 5;"
-```
-Expected: `weather_history` 39,168 rows (6 dropzones x 6,528 hours); `flight_history` 17,309 rows plus the days loaded by the daily flow; `weather_forecast` about 167 hours per dropzone for the next 7 days.
-
-## 7. Create and check the transformation views
-The views are not created automatically. Apply them in this order (`jumpable_time` reads `jumpability_range`); both files can be rerun. Why they are built this way: [README, Transformation](../README.md#transformation).
-```
-cat storage/sql/get_jumpability_range.sql | docker compose -f storage/docker-compose.yml exec -T postgres psql -U skydive -d skydive
-cat storage/sql/get_jumpable_time.sql | docker compose -f storage/docker-compose.yml exec -T postgres psql -U skydive -d skydive
-```
-Expected: `CREATE VIEW` for both (the second file prints `DROP VIEW` first on a rerun). Check:
-```
-docker compose -f storage/docker-compose.yml exec postgres psql -U skydive -d skydive -x \
-  -c "SELECT * FROM jumpability_range;"
-docker compose -f storage/docker-compose.yml exec postgres psql -U skydive -d skydive \
-  -c "SELECT dropzone_id, count(*) AS hours, count(*) FILTER (WHERE jumpable) AS jumpable_hours FROM jumpable_time GROUP BY 1 ORDER BY 1;"
-```
-Expected:
-- `jumpability_range`: one row. On the committed history (before any daily flight load) roughly `min_temp` 3.5, `max_temp` 30.0, `max_wind` 13.3, `max_gust` 25.6, `max_cloud_low` 63, `max_precip` 0, `min_visibility` 21,955, `max_wind_850` 19.5, `max_wind_700` 48.0. Wind is km/h, see the README limitations.
-- `jumpable_time`: one row per dropzone and forecast hour (about 167 per dropzone, 1,002 in total). `jumpable_hours` depends on the forecast of the day; it is between 0 and `hours`, normally clearly below `hours`.
-
-## 8. Rerun
-Start `daily-ingestion/daily` again. The state is **Completed** and the row counts from step 6 stay the same (flights are upserts, the forecast is deleted and reloaded in one transaction, so it always holds only the current 7 days); `jumpable_time` follows the new forecast without a rerun of step 7, it is a view.
-
-## 9. Backfill
-UI: `backfill-flights/backfill` -> **Run** -> **Custom run** with `start` and `end` (YYYY-MM-DD). Or:
-```
+## 5. Load the weather history
+UI: `backfill-weather-history/backfill` → **Run** → **Custom run** with `start` = `2026-01-01` and `end` = yesterday. Or:
+```bash
 docker compose -f storage/docker-compose.yml exec daily_ingestion \
-  prefect deployment run 'backfill-flights/backfill' --param start=2026-10-18 --param end=2026-10-19
+  prefect deployment run 'backfill-weather-history/backfill' --param start=2026-01-01 --param end=2026-12-09
 ```
-Expected: one task run per day. Rerun step 6 to see the added days. Keep ranges short (OpenSky quota).
+Expected: **Completed** after a few minutes, with one `Wrote … rows` line per day, the 7 SQL files, and 7 × `OK`. Now all curated tables are filled.
 
-## 10. Retry (optional)
+## 6. Verify the data lake
+```bash
+set -a; source .env; set +a
+gcloud storage ls gs://$GCS_BUCKET/raw/
+gcloud storage ls gs://$GCS_BUCKET/raw/weather_history/ | wc -l
 ```
-docker compose -f storage/docker-compose.yml stop postgres
-```
-Start `daily` in the UI. The task fails and the log shows `Retry 1/3 will start 300 second(s) from now`. Then:
-```
-docker compose -f storage/docker-compose.yml start postgres
-```
+Expected: four folders (`flights/`, `reference/`, `weather_forecast/`, `weather_history/`), and one `dt=` folder per loaded day.
 
-## Stop
+## 7. Verify BigQuery
+```bash
+bq --project_id="$GCP_PROJECT_ID" --location=europe-west6 query --use_legacy_sql=false < bigquery/verify.sql
 ```
-docker compose -f storage/docker-compose.yml down
+Expected ([`bigquery/verify.sql`](../bigquery/verify.sql)):
+- all `duplicates` rows are 0
+- `dim_dropzone` 6
+- `fact_forecast_jumpability` about 1,008 (6 dropzones × 168 h)
+- `jumpability_range` `n_jump_hours` about 1,200
+- `fact_weather_hour` = 6 × 24 × the number of weather days
+
+The data product:
+```bash
+bq --project_id="$GCP_PROJECT_ID" --location=europe-west6 query --use_legacy_sql=false \
+  'SELECT * FROM skydive_curated.v_forecast_daily WHERE dropzone_id = "LSGB" ORDER BY day_local'
 ```
-Do not add `-v` unless you want to delete the database.
+Expected: one row per day of the next 7 days. `jumpable_hours` is between 0 and 24; in winter it is often 0 (see [Known limitations](../README.md#known-limitations)).
+
+## 8. Rerun (idempotency)
+Run `daily-ingestion/daily` again and repeat step 7. The counts are the same: the same lake files are overwritten, and every table is rebuilt.
+
+## 9. Backfill flights (needs OpenSky)
+```bash
+docker compose -f storage/docker-compose.yml exec daily_ingestion \
+  prefect deployment run 'backfill-flights/backfill' --param start=2026-10-01 --param end=2026-10-02
+```
+Expected: one `flights_to_gcs` task per day, then transform and DQ. Keep ranges short because of the OpenSky quota. If the quota is hit, the task log shows the retry and the day is **not** written.
+
+## 10. Data-quality failure (optional)
+In `daily_ingestion/dq_checks.py`, change `wind_speed_10m_kmh < 0` to `< 100`. Then rebuild (`docker compose -f storage/docker-compose.yml up -d --build daily_ingestion`) and run step 5 for a single day. Expected: the run is **Failed** with `FAIL wind_not_negative` and `RuntimeError: DQ checks failed`. Revert the change and rebuild.
+
+## 11. Tear down
+```bash
+docker compose -f storage/docker-compose.yml down -v
+cd terraform && terraform destroy && cd ..
+rm -rf secrets/
+```
 
 ## Troubleshooting
 | Symptom | Cause / fix |
 |---|---|
-| `postgres` exits, `POSTGRES_PASSWORD is not specified` | `POSTGRES_*` is missing in `.env` |
-| `relation ... does not exist` | The database was created without the schema. Run `down`, `docker volume rm skydive_pgdata`, then start again |
-| `ForeignKeyViolation ... swiss_dropzone` | Seed data not loaded, do step 3 |
-| `column "callsign_id" of relation "jump_aircraft" does not exist` | The volume was created with an older `schema.sql`. Recreate it as in the line above `relation ... does not exist` (the history is reloaded from the committed CSVs in step 4) |
-| `relation "jumpability_range"` or `"jumpable_time" does not exist` | The views are not created automatically, do step 7 |
-| `jumpable_time` or `jumpability_range` is empty / NULL | `weather_forecast` (step 5) or the history (step 4) is empty |
-| Flights task fails with `401 Unauthorized` | Invalid OpenSky credentials in `.env`, see step 5 |
-| `ModuleNotFoundError` / file not found for a script in `ingestion` | The `ingestion` image is old: `docker compose -f storage/docker-compose.yml build ingestion` |
-| Deployments missing in the UI | Check `docker compose -f storage/docker-compose.yml logs daily_ingestion` |
+| `Environment variable GCP_PROJECT_ID is not set` | `.env` missing or not filled in (step 2) |
+| `File /secrets/pipeline-sa.json was not found` | key not created in `secrets/` (step 1) |
+| `403 … Permission denied` on GCS or BigQuery | wrong project in `.env`, or the key belongs to another project's service account |
+| `gcloud iam service-accounts keys create` refused | your organisation blocks key creation (`iam.disableServiceAccountKeyCreation`); use a personal project |
+| Terraform: `Cloud Resource Manager API has not been used` | `gcloud services enable cloudresourcemanager.googleapis.com`, then `terraform apply` again |
+| `Cannot query hive partitioned data … without any associated files` | a lake folder is still empty: do steps 3 and 4 before step 5 |
+| Flights task fails with 401 / `OpenSky request failed` | wrong or missing OpenSky credentials, or quota reached (HTTP 429, resets after up to 24 h) |
+| Deployments missing in the UI | `docker compose -f storage/docker-compose.yml logs daily_ingestion` |
+| Code change has no effect | the code is copied into the image: `up -d --build daily_ingestion` |
+
+---
+
+## Appendix: local PostgreSQL (midterm, development only)
+The production pipeline above does not use Postgres. The local midterm stack still works for development. It needs the `POSTGRES_*` and `PGADMIN_*` values from `.env.example`.
+```bash
+docker compose -f storage/docker-compose.yml up -d postgres pgadmin          # pgAdmin: http://localhost:5050
+R="docker compose -f storage/docker-compose.yml run --rm ingestion python"
+$R storage/scripts/manual_data_ingest.py            # dropzones + jump aircraft
+$R storage/scripts/weather_history_data_ingest.py   # history from data/past
+$R storage/scripts/flight_history_data_ingest.py    # history from data/flights
+$R daily_ingestion/forecast_ingestion_weather.py    # 7-day forecast
+cat storage/sql/get_jumpability_range.sql | docker compose -f storage/docker-compose.yml exec -T postgres psql -U skydive -d skydive
+cat storage/sql/get_jumpable_time.sql     | docker compose -f storage/docker-compose.yml exec -T postgres psql -U skydive -d skydive
+```
+Check: `docker compose -f storage/docker-compose.yml exec postgres psql -U skydive -d skydive -c "SELECT dropzone_id, count(*) FILTER (WHERE jumpable) FROM jumpable_time GROUP BY 1;"`. Note: the Postgres wind columns are named `*_mps`, but the values are km/h (fixed in BigQuery).

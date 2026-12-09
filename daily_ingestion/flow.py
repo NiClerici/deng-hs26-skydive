@@ -1,4 +1,4 @@
-"""Prefect flows: APIs -> GCS data lake (raw/). Transformation and DQ checks follow in later steps."""
+"""Prefect flows: APIs -> GCS data lake (raw/) -> BigQuery transformation -> data-quality checks."""
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
