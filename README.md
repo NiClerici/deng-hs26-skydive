@@ -54,6 +54,30 @@ Production path: API → pandas DataFrame in memory → Parquet → GCS ([`daily
 - **Failure behaviour:** API tasks retry 3× (Open-Meteo after 5 min, OpenSky after 15 min because of the rate limit). If OpenSky fails, the task raises instead of writing an empty file, so a missing day is visible (see [Known limitations](#known-limitations)).
 - **One-off bootstrap:** Jan–Sep 2026 flights were collected for the midterm as CSV ([`data/flights/`](data/flights)) and are uploaded once with [`bootstrap_flights_to_gcs.py`](daily_ingestion/bootstrap_flights_to_gcs.py), because re-fetching them would take days of OpenSky quota.
 
+## Data lake (Cloud Storage)
+The bucket is created by [`terraform/main.tf`](terraform/main.tf). Storage class, encryption, versioning and soft delete are Google's defaults.
+
+| Setting | Value | Why |
+|---|---|---|
+| Location | `europe-west6` (Zurich), single region | same region as the BigQuery datasets |
+| Storage class | Standard | every run reads the files |
+| Access | uniform (IAM only), public access prevented | no per-file permissions to manage |
+| Pipeline access | service account with `storage.objectAdmin` on this bucket only | least privilege |
+| Encryption | Google-managed keys | no sensitive data |
+| Versioning | off | reruns overwrite files on purpose |
+| Soft delete | 7 days | an overwritten or deleted file can still be restored |
+| Lifecycle rules | none | all raw data is kept |
+
+Size of our lake on 2026-12-10: 686 objects, about 6.8 MiB, on average 10 KiB per file.
+
+**Restore a file** within the 7 days: list its earlier versions, then restore one by its generation number.
+```bash
+gcloud storage ls --soft-deleted gs://<bucket>/<path>
+gcloud storage restore gs://<bucket>/<path>#<generation>
+```
+
+**Careful:** `terraform destroy` deletes the bucket **including all data** (`force_destroy = true`).
+
 ## Data model (BigQuery)
 All SQL is in [`bigquery/sql/`](bigquery/sql) and runs in file order. All timestamps are UTC; `*_local` columns are Europe/Zurich for reading.
 
@@ -112,6 +136,7 @@ Facts join to `dim_dropzone` on `dropzone_id`; `fact_jump_flight` joins to `dim_
 - **Flight gaps:** 2026-01-02, 01-03, 11-29 to 12-05 and 12-08 are not loaded yet because the OpenSky daily quota was reached. The backfill flow loads them later without code changes.
 - **Simple setup:** Terraform state is local, the pipeline uses a service-account key file, and Prefect runs on a laptop (scheduled runs only happen while it is on).
 - **Full recompute:** all tables are rebuilt on every run. That is fine at this size; `MERGE` would be the next step for larger data.
+- **Many small files:** the lake gains a few small files per day, which will slow down BigQuery reads as they pile up.
 
 ## Repository layout
 ```
