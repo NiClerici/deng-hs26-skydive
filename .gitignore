@@ -1,8 +1,9 @@
 .env
 __pycache__/
 data/raw/
+data/forecast/
 .terraform/
 *.tfstate*
-data/forecast/
-data/past/
-data/flights/
+terraform.tfvars
+secrets/
+requirements/Course Documents/

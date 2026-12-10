@@ -1,0 +1,95 @@
+# Local stack: PostgreSQL + pgAdmin + Python ingestion container + Prefect orchestrator.
+# Run from the repo root:
+#   docker compose -f storage/docker-compose.yml up -d postgres pgadmin   (pgAdmin: http://localhost:5050)
+#   docker compose -f storage/docker-compose.yml up -d --build orchestrator daily_ingestion   (Prefect UI: http://localhost:4200)
+#   docker compose -f storage/docker-compose.yml run --rm ingestion python storage/scripts/manual_data_ingest.py   (local Postgres, see docs/instruction.md appendix)
+# Credentials come from ../.env (see .env.example), nothing is hardcoded here.
+
+name: skydive
+
+services:
+  postgres:
+    image: postgres:17
+    env_file: ../.env  # POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./sql/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro  # only the schema runs on first start; the other .sql files are ad-hoc queries    
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [skydive]
+
+  ingestion:
+    build:
+      context: ..
+      dockerfile: storage/Dockerfile
+    env_file: ../.env  # OpenSky CLIENT_ID / CLIENT_SECRET + Postgres credentials
+    environment:
+      POSTGRES_HOST: postgres  # service name on the compose network
+      POSTGRES_PORT: 5432
+    volumes:
+      - ../data:/app/data:ro  # the load scripts read the CSVs
+      - ./scripts:/app/storage/scripts:ro  # load scripts, edits apply without rebuilding
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [skydive]
+    command: ["python", "storage/scripts/manual_data_ingest.py"]  # default: seed data; other scripts are passed to `run`
+
+  daily_ingestion:
+    build:
+      context: ..
+      dockerfile: storage/Dockerfile
+    env_file: ../.env  # OpenSky CLIENT_ID / CLIENT_SECRET, GCP_PROJECT_ID, GCS_BUCKET
+    environment:
+      PREFECT_API_URL: http://orchestrator:4200/api  # service name on the compose network
+      GOOGLE_APPLICATION_CREDENTIALS: /secrets/pipeline-sa.json  # overrides the host path from .env
+    volumes:
+      - ../data:/app/data:ro  # seed CSVs (dropzones, jump aircraft) are only read
+      - ../secrets:/secrets:ro  # service-account key, mounted read-only, never baked into the image
+    # The flow writes to GCS only, so it does not need Postgres
+    depends_on:
+      orchestrator:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [skydive]
+    # Prefect serve: registers the "daily" (scheduled) and "backfill" (manual) deployments and runs them
+    command: python daily_ingestion/flow.py
+
+  pgadmin:
+    image: dpage/pgadmin4:9
+    env_file: ../.env  # PGADMIN_DEFAULT_EMAIL, PGADMIN_DEFAULT_PASSWORD
+    ports:
+      - "${PGADMIN_PORT:-5050}:80"
+    volumes:
+      - ./pgadmin-servers.json:/pgadmin4/servers.json:ro  # pre-registers the postgres service
+      - pgadmin:/var/lib/pgadmin
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [skydive]
+
+  orchestrator:
+    image: prefecthq/prefect:3-latest
+    command: prefect server start --host 0.0.0.0
+    ports:
+      - "4200:4200"
+    volumes:
+      - prefect_data:/root/.prefect  # run history (SQLite) survives restarts
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:4200/api/health')"]
+      interval: 10s
+      retries: 10
+    networks: [skydive]
+
+volumes:
+  pgdata:
+  prefect_data:
+  pgadmin:
+
+networks:
+  skydive:
